@@ -1,0 +1,361 @@
+-- ============================================================================
+-- PROJETO: Inventário de Ativos OT e Vulnerabilidades (SecurOT Manager)
+-- SGBD: MySQL 8.0+ / MySQL Workbench
+-- BASE DE DADOS: SegurancaOT_DB (Normalizada na 3.ª Forma Normal - 3FN)
+-- ============================================================================
+
+-- ============================================================================
+-- SECÇÃO 1: DDL — CRIAÇÃO DA BASE DE DADOS E TABELAS
+-- ============================================================================
+
+DROP DATABASE IF EXISTS SegurancaOT_DB;
+
+CREATE DATABASE SegurancaOT_DB
+CHARACTER SET utf8mb4
+COLLATE utf8mb4_unicode_ci;
+
+USE SegurancaOT_DB;
+
+-- 1.1. Tabela Rede (Segmentação Topológica — Modelo Purdue)
+CREATE TABLE Rede (
+ID_Rede INT AUTO_INCREMENT PRIMARY KEY,
+Nome_Rede VARCHAR(80) NOT NULL,
+Nivel_Purdue VARCHAR(40) NOT NULL,
+Sub_Rede_CIDR VARCHAR(20) NOT NULL,
+VLAN INT NOT NULL,
+Zona_Seguranca VARCHAR(60) NOT NULL
+) ENGINE=InnoDB;
+
+-- 1.2. Tabela Ativo (Equipamentos Industriais: PLC, RTU, HMI, Switch)
+CREATE TABLE Ativo (
+ID_Ativo INT AUTO_INCREMENT PRIMARY KEY,
+Codigo_Tag VARCHAR(30) NOT NULL UNIQUE,
+Designacao VARCHAR(120) NOT NULL,
+Tipo_Ativo VARCHAR(30) NOT NULL,
+Fabricante VARCHAR(60) NOT NULL,
+Modelo VARCHAR(60) NOT NULL,
+Versao_Firmware VARCHAR(30) NOT NULL,
+Endereco_IP VARCHAR(15) NOT NULL,
+Criticidade INT NOT NULL CHECK (Criticidade BETWEEN 1 AND 5),
+ID_Rede INT NOT NULL,
+CONSTRAINT fk_ativo_rede
+FOREIGN KEY (ID_Rede) REFERENCES Rede(ID_Rede)
+ON UPDATE CASCADE
+ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+-- 1.3. Tabela Vulnerabilidade (Catálogo CVE / CVSS v3.1)
+CREATE TABLE Vulnerabilidade (
+ID_Vulnerabilidade INT AUTO_INCREMENT PRIMARY KEY,
+Codigo_CVE VARCHAR(25) NOT NULL UNIQUE,
+Titulo VARCHAR(150) NOT NULL,
+Descricao TEXT NOT NULL,
+Score_CVSS DECIMAL(3,1) NOT NULL CHECK (Score_CVSS BETWEEN 0.0 AND 10.0),
+Gravidade VARCHAR(20) NOT NULL,
+Data_Publicacao DATE NOT NULL
+) ENGINE=InnoDB;
+
+-- 1.4. Tabela Risco (Entidade Associativa Ativo <-> Vulnerabilidade)
+CREATE TABLE Risco (
+ID_Risco INT AUTO_INCREMENT PRIMARY KEY,
+ID_Ativo INT NOT NULL,
+ID_Vulnerabilidade INT NOT NULL,
+Data_Detecao DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+Indice_Risco DECIMAL(5,2) NOT NULL,
+Prioridade VARCHAR(20) NOT NULL,
+Estado_Risco VARCHAR(25) NOT NULL DEFAULT 'Aberto',
+CONSTRAINT fk_risco_ativo
+FOREIGN KEY (ID_Ativo) REFERENCES Ativo(ID_Ativo)
+ON UPDATE CASCADE
+ON DELETE CASCADE,
+CONSTRAINT fk_risco_vulnerabilidade
+FOREIGN KEY (ID_Vulnerabilidade) REFERENCES Vulnerabilidade(ID_Vulnerabilidade)
+ON UPDATE CASCADE
+ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- 1.5. Tabela Correcao (Histórico e Validação de Intervenções Técnicas)
+CREATE TABLE Correcao (
+ID_Correcao INT AUTO_INCREMENT PRIMARY KEY,
+ID_Risco INT NOT NULL,
+Tipo_Acao VARCHAR(60) NOT NULL,
+Descricao_Tecnica TEXT NOT NULL,
+Responsavel VARCHAR(80) NOT NULL,
+Data_Aplicacao DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+Estado_Validacao VARCHAR(30) NOT NULL,
+CONSTRAINT fk_correcao_risco
+FOREIGN KEY (ID_Risco) REFERENCES Risco(ID_Risco)
+ON UPDATE CASCADE
+ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- ============================================================================
+-- SECÇÃO 2: STORED PROCEDURES (LÓGICA TRANSACIONAL DE NEGÓCIO)
+-- ============================================================================
+
+DELIMITER $$  -- 2.1. Registar e Priorizar Risco (Fórmula: Criticidade * CVSS) CREATE PROCEDURE sp_RegistarRiscoAtivo ( IN p_ID_Ativo INT, IN p_ID_Vulnerabilidade INT ) BEGIN DECLARE v_Criticidade INT; DECLARE v_CVSS DECIMAL(3,1); DECLARE v_Indice DECIMAL(5,2); DECLARE v_Prioridade VARCHAR(20);      SELECT Criticidade INTO v_Criticidade FROM Ativo WHERE ID_Ativo = p_ID_Ativo;      SELECT Score_CVSS INTO v_CVSS FROM Vulnerabilidade WHERE ID_Vulnerabilidade = p_ID_Vulnerabilidade;      SET v_Indice = v_Criticidade * v_CVSS;      IF v_Indice >= 35.00 THEN SET v_Prioridade = 'P1 - Crítica'; ELSEIF v_Indice >= 20.00 THEN SET v_Prioridade = 'P2 - Alta'; ELSEIF v_Indice >= 10.00 THEN SET v_Prioridade = 'P3 - Média'; ELSE SET v_Prioridade = 'P4 - Baixa'; END IF;      INSERT INTO Risco (ID_Ativo, ID_Vulnerabilidade, Data_Detecao, Indice_Risco, Prioridade, Estado_Risco) VALUES (p_ID_Ativo, p_ID_Vulnerabilidade, NOW(), v_Indice, v_Prioridade, 'Aberto'); END$$
+
+-- 2.2. Aplicar e Validar Correção Técnica
+CREATE PROCEDURE sp_AplicarCorrecao (
+IN p_ID_Risco INT,
+IN p_Tipo_Acao VARCHAR(60),
+IN p_Descricao_Tecnica TEXT,
+IN p_Responsavel VARCHAR(80),
+IN p_Estado_Validacao VARCHAR(30)
+)
+BEGIN
+INSERT INTO Correcao (ID_Risco, Tipo_Acao, Descricao_Tecnica, Responsavel, Data_Aplicacao, Estado_Validacao)
+VALUES (p_ID_Risco, p_Tipo_Acao, p_Descricao_Tecnica, p_Responsavel, NOW(), p_Estado_Validacao);
+
+IF p_Estado_Validacao IN ('Validada', 'Validada em Bancada OT') THEN
+    UPDATE Risco
+    SET Estado_Risco = 'Mitigado'
+    WHERE ID_Risco = p_ID_Risco;
+ELSE
+    UPDATE Risco
+    SET Estado_Risco = 'Em Mitigação'
+    WHERE ID_Risco = p_ID_Risco;
+END IF;
+
+
+END$$  -- 2.3. Obter Fila Prioritária de Riscos Ordenada CREATE PROCEDURE sp_ObterFilaPrioritaria () BEGIN SELECT r.ID_Risco, a.Codigo_Tag, a.Designacao, a.Modelo, rd.Nivel_Purdue, v.Codigo_CVE, a.Criticidade, v.Score_CVSS, r.Indice_Risco, r.Prioridade, r.Estado_Risco, r.Data_Detecao FROM Risco r INNER JOIN Ativo a ON r.ID_Ativo = a.ID_Ativo INNER JOIN Rede rd ON a.ID_Rede = rd.ID_Rede INNER JOIN Vulnerabilidade v ON r.ID_Vulnerabilidade = v.ID_Vulnerabilidade ORDER BY r.Indice_Risco DESC; END$$
+
+DELIMITER ;
+
+-- ============================================================================
+-- SECÇÃO 3: DML — POVOAMENTO INICIAL DA BASE DE DADOS (SEED DATA)
+-- ============================================================================
+
+INSERT INTO Rede (Nome_Rede, Nivel_Purdue, Sub_Rede_CIDR, VLAN, Zona_Seguranca) VALUES
+('Rede Controlo Linha 1', 'Nível 1 - Controlo Básico', '10.10.10.0/24', 10, 'Zona Célula Produção 1'),
+('Rede Subestação & Supervisão', 'Nível 2 - Supervisão Local', '10.10.20.0/24', 20, 'Zona Controlo Elétrico'),
+('Rede DMZ Industrial', 'Nível 3.5 - DMZ IT/OT', '172.16.50.0/24', 50, 'Zona Desmilitarizada OT');
+
+INSERT INTO Ativo (Codigo_Tag, Designacao, Tipo_Ativo, Fabricante, Modelo, Versao_Firmware, Endereco_IP, Criticidade, ID_Rede) VALUES
+('PLC-L1-001', 'Controlador Principal Linha Montagem 1', 'PLC', 'Siemens', 'SIMATIC S7-1500', 'v2.8.1', '10.10.10.11', 5, 1),
+('RTU-SUB-002', 'Unidade Remota Subestação Norte', 'RTU', 'Schneider Electric', 'Easergy T300', 'v2.7.1', '10.10.20.15', 5, 2),
+('HMI-L1-004', 'Painel Operador Célula Robotizada', 'HMI', 'Rockwell Automation', 'PanelView Plus 7', 'v11.00', '10.10.10.24', 4, 1),
+('SW-DMZ-001', 'Switch Core DMZ Industrial', 'Switch Industrial', 'Hirschmann', 'BOBCAT BRS40', 'v09.1.04', '172.16.50.1', 4, 3),
+('PLC-L2-003', 'Controlador Embalamento Automático', 'PLC', 'Siemens', 'SIMATIC S7-1200', 'v4.4.0', '10.10.20.18', 3, 2);
+
+INSERT INTO Vulnerabilidade (Codigo_CVE, Titulo, Descricao, Score_CVSS, Gravidade, Data_Publicacao) VALUES
+('CVE-2022-38465', 'Extração de chave privada global em PLCs SIMATIC S7-1500', 'Permite a atacantes remotos extrair a chave privada global e comprometer comunicações protegidas.', 9.3, 'Crítica', '2022-09-13'),
+('CVE-2023-28489', 'Execução remota de código no servidor web da RTU Easergy T300', 'Falha de validação no servidor web embutido permite execução remota de código arbitrário.', 7.5, 'Alta', '2023-05-16'),
+('CVE-2021-33544', 'Bypass de autenticação em terminais HMI PanelView Plus', 'Permite contornar mecanismos de autenticação através de pedidos manipulados na rede OT.', 8.8, 'Alta', '2021-07-22'),
+('CVE-2020-15782', 'Escrita arbitrária de memória em controladores SIMATIC S7-1200/1500', 'Permite contornar a proteção de memória e escrever código malicioso no controlador.', 8.1, 'Alta', '2020-07-14'),
+('CVE-2023-3595', 'Negação de serviço (DoS) em switches Hirschmann HiOS', 'Pacotes de rede malformados podem provocar reinício inesperado do switch industrial.', 6.5, 'Média', '2023-08-08');
+
+-- Registo dos Riscos Iniciais via Stored Procedure
+CALL sp_RegistarRiscoAtivo(1, 1); -- 46.50 (P1 - Crítica)
+CALL sp_RegistarRiscoAtivo(2, 2); -- 37.50 (P1 - Crítica)
+CALL sp_RegistarRiscoAtivo(3, 3); -- 35.20 (P1 - Crítica)
+CALL sp_RegistarRiscoAtivo(5, 4); -- 24.30 (P2 - Alta)
+CALL sp_RegistarRiscoAtivo(4, 5); -- 26.00 (P2 - Alta)
+
+-- Simulação de Estados Operacionais Iniciais
+UPDATE Risco SET Estado_Risco = 'Em Mitigação' WHERE ID_Risco = 3;
+
+CALL sp_AplicarCorrecao(
+5,
+'Atualização de Firmware Oficial',
+'Atualização de firmware HiOS para v09.1.04 e bloqueio de portas de gestão não utilizadas na DMZ.',
+'Op. João Silva',
+'Validada em Bancada OT'
+);
+
+-- ============================================================================
+-- SECÇÃO 4: QUERIES OPERACIONAIS (CRUD POR CASO DE USO)
+-- ============================================================================
+
+-- 4.1. [UC01] Listar todas as Redes / Zonas Purdue com contagem de ativos
+SELECT
+rd.ID_Rede,
+rd.Nome_Rede,
+rd.Nivel_Purdue,
+rd.Sub_Rede_CIDR,
+rd.VLAN,
+rd.Zona_Seguranca,
+COUNT(a.ID_Ativo) AS Total_Ativos_Alocados
+FROM Rede rd
+LEFT JOIN Ativo a ON rd.ID_Rede = a.ID_Rede
+GROUP BY rd.ID_Rede, rd.Nome_Rede, rd.Nivel_Purdue, rd.Sub_Rede_CIDR, rd.VLAN, rd.Zona_Seguranca
+ORDER BY rd.Nivel_Purdue;
+
+-- 4.2. [UC02] Registar um novo Ativo OT
+INSERT INTO Ativo (Codigo_Tag, Designacao, Tipo_Ativo, Fabricante, Modelo, Versao_Firmware, Endereco_IP, Criticidade, ID_Rede)
+VALUES ('PLC-L1-005', 'Controlador Prensa Hidráulica B', 'PLC', 'Siemens', 'SIMATIC S7-1500', 'v2.9.0', '10.10.10.30', 5, 1);
+
+-- 4.3. [UC02] Consultar Inventário Completo de Ativos (Ecrã 1 - Tabela Principal)
+SELECT
+a.ID_Ativo,
+a.Codigo_Tag,
+a.Designacao,
+a.Tipo_Ativo,
+a.Fabricante,
+a.Modelo,
+a.Versao_Firmware,
+a.Endereco_IP,
+a.Criticidade,
+rd.Nome_Rede,
+rd.Nivel_Purdue,
+rd.VLAN
+FROM Ativo a
+INNER JOIN Rede rd ON a.ID_Rede = rd.ID_Rede
+ORDER BY a.Criticidade DESC, a.Codigo_Tag ASC;
+
+-- 4.4. [UC02] Pesquisar Ativos por Tag, Modelo ou IP (Barra de Pesquisa Ecrã 1)
+SELECT
+a.Codigo_Tag,
+a.Designacao,
+a.Modelo,
+a.Versao_Firmware,
+a.Endereco_IP,
+a.Criticidade,
+rd.Nivel_Purdue
+FROM Ativo a
+INNER JOIN Rede rd ON a.ID_Rede = rd.ID_Rede
+WHERE a.Codigo_Tag LIKE '%PLC%'
+OR a.Modelo LIKE '%S7%'
+OR a.Endereco_IP LIKE '10.10.10.%';
+
+-- 4.5. [UC03] Atualizar Versão de Firmware de um Ativo após Manutenção
+UPDATE Ativo
+SET Versao_Firmware = 'v2.9.2'
+WHERE Codigo_Tag = 'PLC-L1-001';
+
+-- 4.6. [UC04] Registar Nova Vulnerabilidade CVE no Catálogo
+INSERT INTO Vulnerabilidade (Codigo_CVE, Titulo, Descricao, Score_CVSS, Gravidade, Data_Publicacao)
+VALUES ('CVE-2024-38812', 'Falha de controlo de acesso em servidor OPC UA industrial', 'Permite leitura não autorizada de variáveis de processo via OPC UA.', 8.2, 'Alta', '2024-06-18');
+
+-- 4.7. [UC04] Listar Catálogo de Vulnerabilidades ordenado por Severidade (Ecrã 2)
+SELECT
+ID_Vulnerabilidade,
+Codigo_CVE,
+Titulo,
+Score_CVSS,
+Gravidade,
+Data_Publicacao
+FROM Vulnerabilidade
+ORDER BY Score_CVSS DESC;
+
+-- 4.8. [UC06] Reavaliar Índice e Prioridade de Risco (caso mude Criticidade ou CVSS)
+UPDATE Risco r
+INNER JOIN Ativo a ON r.ID_Ativo = a.ID_Ativo
+INNER JOIN Vulnerabilidade v ON r.ID_Vulnerabilidade = v.ID_Vulnerabilidade
+SET
+r.Indice_Risco = a.Criticidade * v.Score_CVSS,
+r.Prioridade = CASE
+WHEN (a.Criticidade * v.Score_CVSS) >= 35.00 THEN 'P1 - Crítica'
+WHEN (a.Criticidade * v.Score_CVSS) >= 20.00 THEN 'P2 - Alta'
+WHEN (a.Criticidade * v.Score_CVSS) >= 10.00 THEN 'P3 - Média'
+ELSE 'P4 - Baixa'
+END
+WHERE r.ID_Risco = 1;
+
+-- 4.9. [UC07] Filtrar Matriz de Exposição por Nível Purdue e Prioridade
+SELECT
+r.ID_Risco,
+a.Codigo_Tag,
+a.Fabricante,
+rd.Nivel_Purdue,
+v.Codigo_CVE,
+r.Indice_Risco,
+r.Prioridade,
+r.Estado_Risco
+FROM Risco r
+INNER JOIN Ativo a ON r.ID_Ativo = a.ID_Ativo
+INNER JOIN Rede rd ON a.ID_Rede = rd.ID_Rede
+INNER JOIN Vulnerabilidade v ON r.ID_Vulnerabilidade = v.ID_Vulnerabilidade
+WHERE r.Prioridade = 'P1 - Crítica'
+AND r.Estado_Risco <> 'Mitigado'
+ORDER BY r.Indice_Risco DESC;
+
+-- 4.10. [UC08] Iniciar Plano de Remediação (Alterar Estado para 'Em Mitigação')
+UPDATE Risco
+SET Estado_Risco = 'Em Mitigação'
+WHERE ID_Risco = 1;
+
+-- 4.11. Remover um Ativo de Teste (Limpeza opcional)
+DELETE FROM Ativo
+WHERE Codigo_Tag = 'PLC-L1-005';
+
+-- ============================================================================
+-- SECÇÃO 5: QUERIES ANALÍTICAS — KPIs DO DASHBOARD E AUDITORIA (Ecrãs 1 e 3)
+-- ============================================================================
+
+-- 5.1. [UC11] Painel Global de KPIs do Dashboard (Ecrã 1 - 4 Cartões Superiores)
+SELECT
+(SELECT COUNT() FROM Ativo) AS Total_Ativos_Catalogados,
+(SELECT COUNT() FROM Rede) AS Total_Redes_Purdue,
+(SELECT COUNT() FROM Risco WHERE Prioridade = 'P1 - Crítica' AND Estado_Risco <> 'Mitigado') AS Riscos_Criticos_P1,
+(SELECT ROUND(AVG(Indice_Risco), 2) FROM Risco WHERE Estado_Risco <> 'Mitigado') AS Indice_Medio_Exposicao,
+(SELECT COUNT() FROM Risco WHERE Estado_Risco <> 'Mitigado') AS Riscos_Em_Aberto,
+(SELECT COUNT() FROM Risco WHERE Estado_Risco = 'Mitigado') AS Riscos_Mitigados,
+ROUND(
+(SELECT COUNT() FROM Risco WHERE Estado_Risco = 'Mitigado') * 100.0 /
+NULLIF((SELECT COUNT(*) FROM Risco), 0),
+1
+) AS Taxa_Mitigacao_Percentagem;
+
+-- 5.2. [UC11] Distribuição de Riscos por Classe de Prioridade (P1 a P4)
+SELECT
+Prioridade,
+COUNT(*) AS Total_Ocorrencias,
+SUM(CASE WHEN Estado_Risco = 'Aberto' THEN 1 ELSE 0 END) AS Abertos,
+SUM(CASE WHEN Estado_Risco = 'Em Mitigação' THEN 1 ELSE 0 END) AS Em_Mitigacao,
+SUM(CASE WHEN Estado_Risco = 'Mitigado' THEN 1 ELSE 0 END) AS Mitigados
+FROM Risco
+GROUP BY Prioridade
+ORDER BY Prioridade ASC;
+
+-- 5.3. [UC11] Exposição de Risco por Nível do Modelo Purdue
+SELECT
+rd.Nivel_Purdue,
+rd.Zona_Seguranca,
+COUNT(DISTINCT a.ID_Ativo) AS Ativos_Na_Zona,
+COUNT(r.ID_Risco) AS Total_Riscos,
+COALESCE(MAX(r.Indice_Risco), 0.00) AS Maior_Indice_Risco
+FROM Rede rd
+LEFT JOIN Ativo a ON rd.ID_Rede = a.ID_Rede
+LEFT JOIN Risco r ON a.ID_Ativo = r.ID_Ativo AND r.Estado_Risco <> 'Mitigado'
+GROUP BY rd.Nivel_Purdue, rd.Zona_Seguranca
+ORDER BY Maior_Indice_Risco DESC;
+
+-- 5.4. [UC12] Histórico Auditável de Correções Aplicadas (Ecrã 3 - Rodapé Esquerdo)
+SELECT
+c.ID_Correcao,
+r.ID_Risco,
+a.Codigo_Tag,
+a.Modelo,
+v.Codigo_CVE,
+c.Tipo_Acao,
+c.Descricao_Tecnica,
+c.Responsavel,
+c.Data_Aplicacao,
+c.Estado_Validacao,
+r.Estado_Risco AS Estado_Atual_Risco
+FROM Correcao c
+INNER JOIN Risco r ON c.ID_Risco = r.ID_Risco
+INNER JOIN Ativo a ON r.ID_Ativo = a.ID_Ativo
+INNER JOIN Vulnerabilidade v ON r.ID_Vulnerabilidade = v.ID_Vulnerabilidade
+ORDER BY c.Data_Aplicacao DESC;
+
+-- 5.5. [UC12] Identificar Ativos Críticos (Criticidade >= 4) com Riscos P1 Pendentes
+SELECT
+a.Codigo_Tag,
+a.Designacao,
+a.Endereco_IP,
+a.Criticidade,
+v.Codigo_CVE,
+v.Score_CVSS,
+r.Indice_Risco,
+r.Estado_Risco,
+DATEDIFF(NOW(), r.Data_Detecao) AS Dias_Em_Exposicao
+FROM Risco r
+INNER JOIN Ativo a ON r.ID_Ativo = a.ID_Ativo
+INNER JOIN Vulnerabilidade v ON r.ID_Vulnerabilidade = v.ID_Vulnerabilidade
+WHERE a.Criticidade >= 4
+AND r.Prioridade = 'P1 - Crítica'
+AND r.Estado_Risco <> 'Mitigado'
+ORDER BY r.Indice_Risco DESC;
+
